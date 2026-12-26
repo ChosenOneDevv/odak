@@ -1,0 +1,246 @@
+#!/usr/bin/env zsh
+#
+# odak: terminalde sakura temalı odaklanma sayacı
+# https://github.com/ChosenOneDevv/odak
+
+emulate -R zsh
+zmodload zsh/datetime || exit 1
+
+SURUM=1.0.0
+KAYIT=${ODAK_KAYIT:-${XDG_STATE_HOME:-$HOME/.local/state}/odak/kayit.tsv}
+SOZLER=${ODAK_SOZLER:-${0:A:h:h}/share/odak/sozler.txt}
+[[ -r $SOZLER ]] || SOZLER=${0:A:h}/sozler.txt
+
+KULLANIM='odak: terminalde odaklanma sayacı
+
+Kullanım:
+  odak                    25 dakika odak, 5 dakika mola, sen çıkana kadar
+  odak 50                 50 dakika odak
+  odak 45 10 3            45 odak, 10 mola, 3 tur
+  odak 25 matematik       Süreyi konusuyla kaydeder
+  odak rapor              Bugün, son 7 gün ve konular
+  odak --surum, --yardim
+
+Tuşlar:  boşluk duraklat   n atla   q çık'
+
+# Betiklerde COLUMNS ve LINES kendiliğinden güncellenmez
+_boyut() {
+    local -a b
+    b=($(stty size 2>/dev/null)) || return 0
+    (( ${b[1]:-0} && ${b[2]:-0} )) && LINES=$b[1] COLUMNS=$b[2]
+    return 0
+}
+
+# Karıştırılmış deste gibi çeker: hepsi çıkmadan hiçbiri tekrar etmez.
+# Satır biçimi: Japoncası|okunuşu|Türkçesi. Sonucu soz dizisine koyar.
+_soz_cek() {
+    local deste=${KAYIT:h}/deste
+    local -a sozler sira
+    local -i i j
+    soz=()
+    [[ -r $SOZLER ]] || return 0
+    sozler=(${(M)${(f)"$(<$SOZLER)"}:#[^#]*\|*\|*})
+    (( $#sozler )) || return 0
+    [[ -r $deste ]] && sira=(${(f)"$(<$deste)"})
+    if [[ ${sira[1]:-} != $#sozler ]] || (( $#sira < 2 )); then
+        sira=({1..$#sozler})
+        for (( i = $#sira; i > 1; i-- )); do
+            j=$(( RANDOM % i + 1 )); local t=$sira[i]; sira[i]=$sira[j]; sira[j]=$t
+        done
+        sira=($#sozler $sira)
+    fi
+    soz=("${(@s:|:)sozler[${sira[2]}]}")
+    sira[2]=()
+    [[ -d ${deste:h} ]] || mkdir -p ${deste:h}
+    print -l -- $sira >| $deste
+}
+
+_odak_rakam() { # rakamın 5 satırını reply içine koyar
+    case $1 in
+        0) reply=('██████' '██  ██' '██  ██' '██  ██' '██████') ;; 1) reply=('  ██  ' '████  ' '  ██  ' '  ██  ' '██████') ;;
+        2) reply=('██████' '    ██' '██████' '██    ' '██████') ;; 3) reply=('██████' '    ██' ' █████' '    ██' '██████') ;;
+        4) reply=('██  ██' '██  ██' '██████' '    ██' '    ██') ;; 5) reply=('██████' '██    ' '██████' '    ██' '██████') ;;
+        6) reply=('██████' '██    ' '██████' '██  ██' '██████') ;; 7) reply=('██████' '    ██' '   ██ ' '  ██  ' '  ██  ') ;;
+        8) reply=('██████' '██  ██' '██████' '██  ██' '██████') ;; 9) reply=('██████' '██  ██' '██████' '    ██' '██████') ;;
+        :) reply=('  ' '██' '  ' '██' '  ') ;;
+    esac
+}
+
+_odak_sure() { # dakikayı okunur yazar
+    if (( $1 >= 60 )); then print -rn -- "$(( $1 / 60 )) sa $(( $1 % 60 )) dk"; else print -rn -- "$1 dk"; fi
+}
+
+_odak_yaz() { # saniye, konu: en az 1 dakikaysa kaydeder
+    (( $1 >= 60 )) || return 0
+    [[ -d ${KAYIT:h} ]] || mkdir -p ${KAYIT:h}
+    print -r -- "$(strftime %F $EPOCHSECONDS)"$'\t'"$(( ($1 + 30) / 60 ))"$'\t'"${2//$'\t'/ }" >>$KAYIT
+    (( _odak_toplam += ($1 + 30) / 60 ))
+    return 0
+}
+
+_odak_haber() { # başlık, metin
+    if (( $+commands[notify-send] )); then notify-send -a Odak -i appointment-soon "$1" "$2" 2>/dev/null
+    elif (( $+commands[osascript] )); then osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' "$1" "$2" &>/dev/null
+    fi
+    print -n '\a'
+    local s
+    for s in /usr/share/sounds/ocean/stereo/completion-success.oga /usr/share/sounds/freedesktop/stereo/complete.oga; do
+        [[ -r $s ]] || continue
+        if (( $+commands[pw-play] )); then pw-play $s &>/dev/null &!
+        elif (( $+commands[paplay] )); then paplay $s &>/dev/null &!
+        fi
+        break
+    done
+    return 0
+}
+
+_odak_ortala() { # metin, renk
+    local -i bos=$(( (COLUMNS - ${(m)#1}) / 2 ))
+    (( bos < 0 )) && bos=0
+    _ekran+=${(l:bos:)}$2$1$'\e[0m\e[K\n'
+}
+
+# Bir aşamayı sayar: tür (odak/mola), saniye, tur yazısı.
+# REPLY: geçen saniye. Dönüş: 0 bitti, 1 atlandı, 2 çıkıldı
+_odak_say() {
+    local tur=$1 yazi=$3 tus _ekran saat baslik renk s
+    local -i toplam=$2 dolu en=34 ust i sonboy=0
+    local -F kalan=$2 onceki=$EPOCHREALTIME simdi
+    local duraklat= sonuc=
+    local -a satir reply atasoz
+    local -r sis=$'\e[38;2;160;140;153m' beyaz=$'\e[38;2;240;228;234m' bar=$'\e[38;2;245;169;196m' bosbar=$'\e[38;2;90;56;80m'
+    if [[ $tur == odak ]]; then renk=$'\e[1;38;2;245;169;196m' baslik='集中  O D A K'
+    else renk=$'\e[1;38;2;181;207;148m' baslik='休憩  M O L A'; fi
+    local -a soz; _soz_cek; atasoz=("${soz[@]}")
+    while true; do
+        simdi=$EPOCHREALTIME
+        [[ -z $duraklat ]] && (( kalan -= simdi - onceki ))
+        onceki=$simdi
+        (( kalan <= 0 )) && { kalan=0; sonuc=0 }
+        i=$(( kalan + 0.999 ))
+        saat=$(printf '%02d:%02d' $(( i / 60 )) $(( i % 60 )))
+        _ekran=
+        if (( LINES * 1000 + COLUMNS != sonboy )); then _ekran=$'\e[2J'; sonboy=$(( LINES * 1000 + COLUMNS )); fi
+        _ekran+=$'\e[H'
+        if (( LINES >= 17 && COLUMNS >= 44 )); then
+            ust=$(( (LINES - 17) / 2 ))
+            for (( i = 0; i < ust; i++ )); do _ekran+=$'\e[K\n'; done
+            _odak_ortala "$baslik" $renk
+            _odak_ortala "$yazi" $sis
+            _ekran+=$'\e[K\n'
+            satir=('' '' '' '' '')
+            for s in ${(s::)saat}; do
+                _odak_rakam $s
+                for (( i = 1; i <= 5; i++ )); do satir[i]+="${satir[i]:+  }$reply[i]"; done
+            done
+            for s in "${satir[@]}"; do _odak_ortala "$s" "${duraklat:+$sis}${${duraklat:-$renk}#1}"; done
+            _ekran+=$'\e[K\n'
+            dolu=$(( (toplam - kalan) * en / toplam ))
+            _ekran+="${(l:$(( (COLUMNS - en - 1) / 2 )):)}$bar${(l:dolu::━:)}❀$bosbar${(l:en - dolu::─:)}"$'\e[0m\e[K\n'
+            _ekran+=$'\e[K\n'
+            if [[ -n ${atasoz[1]:-} ]]; then
+                _odak_ortala "$atasoz[1]" $bar
+                if (( ${(m)#atasoz[3]} < COLUMNS )); then _odak_ortala "$atasoz[3]" $beyaz; else _ekran+=$'\e[K\n'; fi
+            else _ekran+=$'\e[K\n\e[K\n'; fi
+            _ekran+=$'\e[K\n'
+            _odak_ortala "boşluk: ${duraklat:+devam}${${duraklat:-duraklat}#1}   n: atla   q: çık" $sis
+        else
+            _ekran+="$renk$saat"$'\e[0m'" $sis$yazi${duraklat:+  (duraklatıldı)}"$'\e[0m\e[K'
+        fi
+        print -rn -- "$_ekran"$'\e[0m\e[J\e]0;'"$saat ${tur}"$'\a'
+        [[ ${TERM_PROGRAM:-} == ghostty ]] && print -n "\e]9;4;${${duraklat:+4}:-1};$(( (toplam - kalan) * 100 / toplam | 0 ))\a"
+        [[ -n $sonuc ]] && break
+        tus=
+        read -rsk1 -t 0.25 tus 2>/dev/null
+        (( _odak_kes )) && tus=q
+        case $tus in
+            ' ') if [[ -n $duraklat ]]; then duraklat=; else duraklat=1; fi ;;
+            [nN]) sonuc=1 ;;
+            [qQ]) sonuc=2 ;;
+        esac
+    done
+    local -i gecen=$(( toplam - kalan ))
+    REPLY=$gecen
+    return $sonuc
+}
+
+_odak_rapor() {
+    [[ -s $KAYIT ]] || { echo "Henüz kayıt yok. Başlamak için: odak"; return }
+    local -A gun konu
+    local tarih konuadi g ad
+    local -a adlar=(Paz Pzt Sal Çar Per Cum Cmt)
+    local -i dk enb=1 hafta=0 i
+    local -r pembe=$'\e[38;2;245;169;196m' sis=$'\e[38;2;160;140;153m' b=$'\e[0m'
+    local ilk=$(strftime %F $(( EPOCHSECONDS - 6 * 86400 )))
+    while IFS=$'\t' read -r tarih dk konuadi; do
+        [[ $tarih < $ilk ]] && continue
+        (( gun[$tarih] += dk, hafta += dk ))
+        [[ -n $konuadi ]] && (( konu[$konuadi] += dk ))
+    done <$KAYIT
+    for g in ${(v)gun}; do (( g > enb )) && enb=$g; done
+    print
+    for (( i = 6; i >= 0; i-- )); do
+        g=$(strftime %F $(( EPOCHSECONDS - i * 86400 )))
+        ad=$adlar[$(( $(strftime %w $(( EPOCHSECONDS - i * 86400 ))) + 1 ))]
+        dk=${gun[$g]:-0}
+        print -r -- "  $sis$ad$b  $pembe${(l:$(( (dk * 30 + enb - 1) / enb ))::━:)}$b $sis$( (( dk )) && _odak_sure $dk || print -rn -- - )$b"
+    done
+    print -r -- $'\n'"  Bugün $(_odak_sure ${gun[$(strftime %F $EPOCHSECONDS)]:-0}), son 7 gün $(_odak_sure $hafta)"
+    if (( $#konu )); then
+        print
+        for g in ${(k)konu}; do print -r -- "$konu[$g]"$'\t'"$g"; done | sort -rn | head -8 |
+            while IFS=$'\t' read -r dk g; do print -r -- "  ${(r:20:)g} $sis$(_odak_sure $dk)$b"; done
+    fi
+}
+
+odak() {
+    case ${1:-} in
+        rapor) _odak_rapor; return ;;
+        --surum|--version|-v) print -r -- "odak $SURUM"; return ;;
+        --yardim|--help|-h) print -r -- "$KULLANIM"; return ;;
+    esac
+    local -a sayi
+    while [[ ${1:-} == <-> ]] && (( $#sayi < 3 )); do sayi+=($1); shift; done
+    if [[ ${1:-} == -* ]] || (( ${sayi[1]:-25} < 1 || ${sayi[1]:-25} > 300 || ${sayi[2]:-5} > 120 )); then
+        print -r -- "$KULLANIM" >&2; return 1
+    fi
+    [[ -t 0 && -t 1 ]] || { echo "odak bir terminal penceresi ister." >&2; return 1 }
+    local -i is=${sayi[1]:-25} mola=${sayi[2]:-5} turlar=${sayi[3]:-0} n=1 _odak_toplam=0 _odak_kes=0 durum
+    local konu="$*" ek tus REPLY
+    ek=${konu:+   $konu}
+    _boyut
+    trap _boyut WINCH
+    trap '_odak_kes=1' INT TERM HUP
+    print -n '\e[?1049h\e[?25l'
+    {
+        while true; do
+            _odak_say odak $(( is * 60 )) "Tur $n${${turlar:#0}:+/$turlar}$ek"; durum=$?
+            _odak_yaz $REPLY "$konu"
+            (( durum == 2 )) && break
+            if (( turlar && n >= turlar )); then _odak_haber "Hepsi bitti" "$n tur tamamlandı."; break; fi
+            if (( mola )); then
+                (( durum == 0 )) && _odak_haber "Mola zamanı" "$is dakika bitti. $mola dakika dinlen."
+                _odak_say mola $(( mola * 60 )) "Tur $n bitti"; durum=$?
+                (( durum == 2 )) && break
+                (( durum == 0 )) && _odak_haber "Mola bitti" "Yeni tur için terminalde bir tuşa bas."
+            else _odak_haber "Tur bitti" "$is dakika tamam. Yeni tur için bir tuşa bas."
+            fi
+            (( ++n ))
+            # Başında değilken süre işlemesin diye yeni tur senin tuşunla başlar
+            if (( durum == 0 )); then
+                local _ekran=$'\e[H\e[2J'; repeat $(( LINES / 2 - 1 )) _ekran+=$'\n'
+                _odak_ortala "Tur $n için bir tuşa bas, bitirmek için q" $'\e[38;2;245;169;196m'
+                print -rn -- "$_ekran"
+                tus=; until [[ -n $tus ]]; do read -rsk1 -t 1 tus 2>/dev/null; (( _odak_kes )) && tus=q; done
+                [[ $tus == [qQ] ]] && break
+            fi
+        done
+    } always {
+        [[ ${TERM_PROGRAM:-} == ghostty ]] && print -n '\e]9;4;0\a'
+        print -n '\e[?25h\e[?1049l\e]0;\a'
+    }
+    if (( _odak_toplam )); then print -r -- $'\e[38;2;245;169;196m❀\e[0m '"$(_odak_sure $_odak_toplam) odaklandın. Tamamı için: odak rapor"; fi
+    return 0
+}
+
+odak "$@"
